@@ -1,10 +1,17 @@
 import csv
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 
 airflow = pytest.importorskip("airflow")
-import dags.etl_pipeline_dag as dag_module
+_DAG_PATH = Path(__file__).resolve().parents[2] / "dags" / "etl_pipeline_dag.py"
+_DAG_SPEC = importlib.util.spec_from_file_location(
+    "telecom_ops_etl_pipeline_dag", _DAG_PATH
+)
+dag_module = importlib.util.module_from_spec(_DAG_SPEC)
+_DAG_SPEC.loader.exec_module(dag_module)
 import extract
 from run_identity import run_path_component
 from staging import read_rows

@@ -1,10 +1,16 @@
+import importlib.util
 import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from scripts import run_pipeline
+_RUN_PIPELINE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_pipeline.py"
+_RUN_PIPELINE_SPEC = importlib.util.spec_from_file_location(
+    "telecom_ops_run_pipeline", _RUN_PIPELINE_PATH
+)
+run_pipeline = importlib.util.module_from_spec(_RUN_PIPELINE_SPEC)
+_RUN_PIPELINE_SPEC.loader.exec_module(run_pipeline)
 
 
 def _stub_pipeline_inputs(monkeypatch, *, task_errors=None):
