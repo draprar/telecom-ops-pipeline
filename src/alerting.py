@@ -14,6 +14,7 @@ embeds the webhook URL (the secret) in both the message and the traceback.
 
 import logging
 import os
+import re
 
 import requests
 
@@ -34,22 +35,35 @@ _ALERT_SEND_ERRORS = (
     ValueError,
     requests.RequestException,
 )
+_SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,100}\Z")
+
+
+def _safe_identifier(value, fallback):
+    if not isinstance(value, str) or not _SAFE_IDENTIFIER.fullmatch(value):
+        return fallback
+    return value
 
 
 def _build_message(context: dict) -> str:
-    dag_id = context["dag"].dag_id
-    task_id = context["task_instance"].task_id
-    run_id = context["run_id"]
+    dag = context.get("dag")
+    task_instance = context.get("task_instance")
+    dag_id = _safe_identifier(getattr(dag, "dag_id", None), "unknown-dag")
+    task_id = _safe_identifier(
+        getattr(task_instance, "task_id", None), "unknown-task"
+    )
+    run_id = _safe_identifier(context.get("run_id"), "unknown-run")
     exception = context.get("exception")
-    log_url = context["task_instance"].log_url
+    if exception is None or isinstance(exception, str):
+        exception_type = "UnknownError"
+    else:
+        exception_type = _safe_identifier(type(exception).__name__, "UnknownError")
 
     return (
         "\U0001F6A8 Airflow task failed\n"
         f"DAG: {dag_id}\n"
         f"Task: {task_id}\n"
         f"Run: {run_id}\n"
-        f"Error: {exception}\n"
-        f"Logs: {log_url}"
+        f"Error type: {exception_type}\n"
     )
 
 

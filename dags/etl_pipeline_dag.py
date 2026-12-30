@@ -11,7 +11,13 @@ from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
 from alerting import notify_on_failure
-from extract import load_crm_tasks, load_erp_materials, load_technician_logs
+from extract import (
+    capture_source_snapshot,
+    load_crm_tasks_from_directory,
+    load_erp_materials_from_directory,
+    load_technician_logs_from_directory,
+    require_source_snapshot,
+)
 from load import load_pipeline
 from pipeline import (
     build_warehouse_rows,
@@ -53,10 +59,21 @@ def _staging_dir(run_id: str) -> Path:
 
 def extract_task(ti, **kwargs):
     staging_dir = _staging_dir(ti.run_id)
+    snapshot_dir = capture_source_snapshot(ti.run_id)
+    snapshot_dir = require_source_snapshot(ti.run_id)
 
-    tasks_path = write_rows(staging_dir / "tasks.parquet", load_crm_tasks())
-    materials_path = write_rows(staging_dir / "materials.parquet", load_erp_materials())
-    tech_logs_path = write_rows(staging_dir / "tech_logs.parquet", load_technician_logs())
+    tasks_path = write_rows(
+        staging_dir / "tasks.parquet",
+        [row for _row_number, row in load_crm_tasks_from_directory(snapshot_dir)],
+    )
+    materials_path = write_rows(
+        staging_dir / "materials.parquet",
+        [row for _row_number, row in load_erp_materials_from_directory(snapshot_dir)],
+    )
+    tech_logs_path = write_rows(
+        staging_dir / "tech_logs.parquet",
+        [row for _row_number, row in load_technician_logs_from_directory(snapshot_dir)],
+    )
 
     ti.xcom_push(key="tasks_path", value=tasks_path)
     ti.xcom_push(key="materials_path", value=materials_path)
@@ -73,10 +90,17 @@ def validate_task(ti, **kwargs):
     materials = read_rows(ti.xcom_pull(key="materials_path", task_ids="extract"))
     tech_logs = read_rows(ti.xcom_pull(key="tech_logs_path", task_ids="extract"))
 
-    clean_tasks, clean_materials, quarantined_tasks, quarantined_materials = split_extracted(
-        tasks, materials, tech_logs
+    (
+        clean_tasks,
+        clean_materials,
+        quarantined_tasks,
+        quarantined_materials,
+        clean_tech_logs,
+        quarantined_technicians,
+    ) = split_extracted(tasks, materials, tech_logs)
+    log_quarantine_summary(
+        quarantined_tasks, quarantined_materials, quarantined_technicians
     )
-    log_quarantine_summary(quarantined_tasks, quarantined_materials)
 
     staging_dir = _staging_dir(ti.run_id)
     ti.xcom_push(
@@ -86,6 +110,10 @@ def validate_task(ti, **kwargs):
     ti.xcom_push(
         key="clean_materials_path",
         value=write_rows(staging_dir / "clean_materials.parquet", clean_materials),
+    )
+    ti.xcom_push(
+        key="clean_tech_logs_path",
+        value=write_rows(staging_dir / "clean_tech_logs.parquet", clean_tech_logs),
     )
     # Staging only — Postgres quarantine_records is the review store, written at load.
     ti.xcom_push(
@@ -100,16 +128,25 @@ def validate_task(ti, **kwargs):
             staging_dir / "quarantine_materials.parquet", quarantined_materials
         ),
     )
+    ti.xcom_push(
+        key="quarantine_technicians_path",
+        value=write_quarantine_entries(
+            staging_dir / "quarantine_technicians.parquet",
+            quarantined_technicians,
+        ),
+    )
 
 
 def transform_task(ti, **kwargs):
     clean_tasks = read_rows(ti.xcom_pull(key="clean_tasks_path", task_ids="validate"))
     clean_materials = read_rows(ti.xcom_pull(key="clean_materials_path", task_ids="validate"))
-    tech_logs = read_rows(ti.xcom_pull(key="tech_logs_path", task_ids="extract"))
+    clean_tech_logs = read_rows(
+        ti.xcom_pull(key="clean_tech_logs_path", task_ids="validate")
+    )
 
     staging_dir = _staging_dir(ti.run_id)
     dim_technician, dim_material, dim_date, fact_rows, material_lines = build_warehouse_rows(
-        clean_tasks, clean_materials, tech_logs
+        clean_tasks, clean_materials, clean_tech_logs
     )
 
     ti.xcom_push(
@@ -146,6 +183,9 @@ def load_task(ti, **kwargs):
     quarantined_materials = read_quarantine_entries(
         ti.xcom_pull(key="quarantine_materials_path", task_ids="validate")
     )
+    quarantined_technicians = read_quarantine_entries(
+        ti.xcom_pull(key="quarantine_technicians_path", task_ids="validate")
+    )
 
     # Airflow-native connection lookup instead of os.getenv()/load_dotenv():
     # the credentials live in an Airflow Connection (here defined via the
@@ -157,7 +197,7 @@ def load_task(ti, **kwargs):
     try:
         load_pipeline(
             conn,
-            _run_slug(ti),
+            ti.run_id,
             quarantined_tasks,
             quarantined_materials,
             dim_technician_rows,
@@ -165,6 +205,7 @@ def load_task(ti, **kwargs):
             dim_date_rows,
             fact_rows,
             material_lines,
+            quarantined_technicians,
         )
         logger.info(
             "Loaded %d fact rows and %d material lines.",

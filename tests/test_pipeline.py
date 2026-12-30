@@ -11,12 +11,12 @@ from pipeline import (
 def test_sanitize_run_id_replaces_characters_illegal_on_ntfs():
     assert (
         sanitize_run_id("manual__2026-09-05T12:00:00+00:00")
-        == "manual__2026-09-05T12_00_00_00_00"
+        .startswith("manual__2026-09-05T12_00_00_00_00_")
     )
 
 
 def test_sanitize_run_id_falls_back_when_empty():
-    assert sanitize_run_id(":::") == "run"
+    assert sanitize_run_id(":::").startswith("run_")
 
 
 def test_split_extracted_keeps_valid_rows(monkeypatch):
@@ -37,7 +37,7 @@ def test_split_extracted_keeps_valid_rows(monkeypatch):
         {"technician_name": "Jan Kowalski", "region": "Gdansk", "hire_date": "2020-01-01"}
     ]
 
-    clean_tasks, clean_materials, q_tasks, q_materials = split_extracted(
+    clean_tasks, clean_materials, q_tasks, q_materials, clean_hr, q_hr = split_extracted(
         tasks, materials, tech_logs
     )
 
@@ -45,6 +45,8 @@ def test_split_extracted_keeps_valid_rows(monkeypatch):
     assert clean_materials == materials
     assert q_tasks == []
     assert q_materials == []
+    assert clean_hr[0]["region"] == "Gdansk"
+    assert q_hr == []
 
 
 def test_split_extracted_quarantines_unknown_technician():
@@ -65,7 +67,7 @@ def test_split_extracted_quarantines_unknown_technician():
         {"technician_name": "Jan Kowalski", "region": "Gdansk", "hire_date": "2020-01-01"}
     ]
 
-    clean_tasks, clean_materials, q_tasks, q_materials = split_extracted(
+    clean_tasks, clean_materials, q_tasks, q_materials, _clean_hr, _q_hr = split_extracted(
         tasks, materials, tech_logs
     )
 
@@ -74,6 +76,45 @@ def test_split_extracted_quarantines_unknown_technician():
     assert len(q_tasks) == 1
     assert "not in technician logs" in q_tasks[0]["errors"][0]
     assert q_materials[0]["errors"]
+
+
+def test_split_extracted_quarantines_all_canonical_duplicate_tasks():
+    tasks = [
+        {
+            "task_id": "123",
+            "technician_name": "Jan Kowalski",
+            "duration_minutes": "60",
+            "task_date": "2026-08-17",
+            "task_type": "repair",
+            "status": "completed",
+        },
+        {
+            "task_id": " 00123 ",
+            "technician_name": "Jan Kowalski",
+            "duration_minutes": "60",
+            "task_date": "2026-08-17",
+            "task_type": "repair",
+            "status": "completed",
+        },
+    ]
+    tech_logs = [
+        {"technician_name": "Jan Kowalski", "region": "Gdansk", "hire_date": "2020-01-01"}
+    ]
+
+    (
+        clean_tasks,
+        clean_materials,
+        quarantined_tasks,
+        _quarantined_materials,
+        _clean_hr,
+        _q_hr,
+    ) = split_extracted(
+        tasks, [], tech_logs
+    )
+
+    assert clean_tasks == []
+    assert clean_materials == []
+    assert [entry["record"] for entry in quarantined_tasks] == tasks
 
 
 def test_split_extracted_quarantines_bad_task_id_without_keyerror():
@@ -91,7 +132,7 @@ def test_split_extracted_quarantines_bad_task_id_without_keyerror():
         {"technician_name": "Jan Kowalski", "region": "Gdansk", "hire_date": "2020-01-01"}
     ]
 
-    clean_tasks, clean_materials, q_tasks, _q_materials = split_extracted(
+    clean_tasks, clean_materials, q_tasks, _q_materials, _clean_hr, _q_hr = split_extracted(
         tasks, materials, tech_logs
     )
 
@@ -113,7 +154,7 @@ def test_log_quarantine_summary_when_rows_present(caplog):
             [{"record": {"task_id": "1"}, "errors": ["bad"]}],
             [],
         )
-    assert "Quarantined 1 task(s) and 0 material row(s)" in caplog.text
+    assert "Quarantined 1 task(s), 0 material row(s), and 0 technician row(s)" in caplog.text
 
 
 def test_build_warehouse_rows_delegates_to_transform():
@@ -144,3 +185,14 @@ def test_build_warehouse_rows_delegates_to_transform():
     assert facts[0]["task_id"] == 1
     assert "total_cost" not in facts[0]
     assert lines[0]["line_cost"] == 20.0
+
+
+def test_hr_quarantine_is_separate_from_work_order_metrics(caplog):
+    with caplog.at_level(logging.WARNING, logger="pipeline"):
+        log_quarantine_summary(
+            [],
+            [],
+            [{"record": {"technician_name": "Jan"}, "errors": ["bad"]}],
+        )
+    assert "0 task(s), 0 material row(s), and 1 technician row(s)" in caplog.text
+    assert "Quarantined 1 task(s)" not in caplog.text

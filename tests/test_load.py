@@ -17,6 +17,7 @@ from load import (
     load_star_schema,
     replace_material_lines,
 )
+from record_serialization import decode_record
 
 
 def test_get_connection_uses_env(monkeypatch):
@@ -107,6 +108,7 @@ def test_load_facts_maps_ids_and_upserts_without_material_columns():
     sql, params = cur.execute.call_args.args
     assert "INSERT INTO fact_work_orders" in sql
     assert "ON CONFLICT (task_id) DO UPDATE" in sql
+    assert "pipeline_run_id" not in sql
     assert "material_id" not in sql
     assert params == (1, 1, 100, "repair", 60, "completed")
 
@@ -134,6 +136,17 @@ def test_replace_material_lines_deletes_batch_then_inserts():
     insert_sql, insert_params = cur.execute.call_args_list[1].args
     assert "INSERT INTO fact_work_order_materials" in insert_sql
     assert insert_params == (1, 10, 2.0, 20.0)
+
+
+def test_replace_material_lines_empty_snapshot_deletes_previous_lines():
+    cur = MagicMock()
+
+    replace_material_lines(cur, [], {"cable": 10}, {1})
+
+    cur.execute.assert_called_once()
+    sql, params = cur.execute.call_args.args
+    assert "DELETE FROM fact_work_order_materials" in sql
+    assert params == ([1],)
 
 
 def test_load_star_schema_commits_once():
@@ -194,8 +207,16 @@ def test_load_quarantine_records_inserts_task_and_material_rows():
     load_quarantine_records(
         cur,
         "run-1",
-        [{"record": {"task_id": "9", "status": "open"}, "errors": ["bad duration"]}],
-        [{"record": {"task_id": "9", "material_name": "cable"}, "errors": ["cascaded"]}],
+        [{
+            "record": {"task_id": "9", "status": "open"},
+            "errors": ["bad duration"],
+            "source_row_number": 2,
+        }],
+        [{
+            "record": {"task_id": "9", "material_name": "cable"},
+            "errors": ["cascaded"],
+            "source_row_number": 3,
+        }],
     )
 
     assert cur.execute.call_count == 2
@@ -205,13 +226,54 @@ def test_load_quarantine_records_inserts_task_and_material_rows():
     assert first_params[1] == "crm_tasks"
     assert first_params[2] == "9"
     assert isinstance(first_params[3], Json)
-    assert first_params[3].adapted == {"task_id": "9", "status": "open"}
-    assert first_params[4] == ["bad duration"]
+    assert decode_record(first_params[3].adapted) == {"task_id": "9", "status": "open"}
+    assert first_params[4] == 2
+    assert first_params[5] == ["bad duration"]
 
     _, second_params = cur.execute.call_args_list[1].args
     assert second_params[1] == "erp_materials"
     assert second_params[2] == "9"
-    assert second_params[4] == ["cascaded"]
+    assert second_params[4] == 3
+    assert second_params[5] == ["cascaded"]
+
+
+def test_load_quarantine_records_canonicalizes_valid_task_id():
+    cur = MagicMock()
+
+    from load import load_quarantine_records
+
+    load_quarantine_records(
+        cur,
+        "run-1",
+        [{
+            "record": {"task_id": " 00123 "},
+            "errors": ["duplicate"],
+            "source_row_number": 1,
+        }],
+        [],
+    )
+
+    _sql, params = cur.execute.call_args.args
+    assert params[2] == "123"
+
+
+def test_load_quarantine_records_keeps_hr_rows_out_of_task_source():
+    cur = MagicMock()
+    load_quarantine_records(
+        cur,
+        "run-1",
+        [],
+        [],
+        [{
+            "record": {"technician_name": "Jan"},
+            "errors": ["missing region"],
+            "source_row_number": 2,
+        }],
+    )
+
+    params = cur.execute.call_args.args[1]
+    assert params[1] == "technician_logs"
+    assert params[4] == 2
 
 
 def test_commit_quarantine_records_skips_empty_batch():
@@ -219,6 +281,41 @@ def test_commit_quarantine_records_skips_empty_batch():
     commit_quarantine_records(conn, "run-1", [], [])
     conn.cursor.assert_not_called()
     conn.commit.assert_not_called()
+
+
+def test_load_quarantine_records_is_retry_idempotent_by_source_position():
+    cur = MagicMock()
+    entry = {
+        "record": {"task_id": "123"},
+        "errors": ["Duplicate task ID found: 123"],
+        "source_row_number": 2,
+    }
+
+    load_quarantine_records(cur, "run-1", [entry], [])
+
+    sql, params = cur.execute.call_args.args
+    assert "ON CONFLICT (pipeline_run_id, source_system, source_row_number)" in sql
+    assert "WHERE source_row_number IS NOT NULL" in sql
+    assert params[4] == 2
+
+
+@pytest.mark.parametrize("source_row_number", [None, 0, -1, True, 2_147_483_648])
+def test_load_quarantine_records_rejects_missing_or_invalid_source_identity(
+    source_row_number,
+):
+    cur = MagicMock()
+    with pytest.raises(ValueError, match="require a positive"):
+        load_quarantine_records(
+            cur,
+            "run-1",
+            [{
+                "record": {"task_id": "1"},
+                "errors": ["invalid"],
+                "source_row_number": source_row_number,
+            }],
+            [],
+        )
+    cur.execute.assert_not_called()
 
 
 def test_commit_quarantine_records_commits_then_star_can_fail_separately():
@@ -229,7 +326,7 @@ def test_commit_quarantine_records_commits_then_star_can_fail_separately():
     commit_quarantine_records(
         conn,
         "run-1",
-        [{"record": {"task_id": "1"}, "errors": ["bad"]}],
+        [{"record": {"task_id": "1"}, "errors": ["bad"], "source_row_number": 1}],
         [],
     )
     conn.commit.assert_called_once()
@@ -246,7 +343,7 @@ def test_commit_quarantine_records_rolls_back_on_error():
         commit_quarantine_records(
             conn,
             "run-1",
-            [{"record": {"task_id": "1"}, "errors": ["bad"]}],
+            [{"record": {"task_id": "1"}, "errors": ["bad"], "source_row_number": 1}],
             [],
         )
 
@@ -261,10 +358,10 @@ def test_load_pipeline_commits_quarantine_before_star(monkeypatch):
     monkeypatch.setattr("load.commit_quarantine_records", commit_dq)
     monkeypatch.setattr("load.load_star_schema", load_star)
 
-    q_tasks = [{"record": {"task_id": "1"}, "errors": ["bad"]}]
+    q_tasks = [{"record": {"task_id": "1"}, "errors": ["bad"], "source_row_number": 1}]
     load_pipeline(conn, "run-1", q_tasks, [], [], [], [], [], [])
 
-    commit_dq.assert_called_once_with(conn, "run-1", q_tasks, [])
+    commit_dq.assert_called_once_with(conn, "run-1", q_tasks, [], ())
     load_star.assert_called_once()
     assert commit_dq.call_args[0][0] is conn
     assert load_star.call_args[0][0] is conn
@@ -283,7 +380,7 @@ def test_load_pipeline_does_not_load_star_if_quarantine_fails(monkeypatch):
         load_pipeline(
             conn,
             "run-1",
-            [{"record": {"task_id": "1"}, "errors": ["bad"]}],
+            [{"record": {"task_id": "1"}, "errors": ["bad"], "source_row_number": 1}],
             [],
             [],
             [],
@@ -307,7 +404,11 @@ def test_load_pipeline_star_failure_happens_after_quarantine_commit(monkeypatch)
         load_pipeline(
             conn,
             "run-1",
-            [{"record": {"task_id": "1"}, "errors": ["bad"]}],
+            [{
+                "record": {"task_id": "1"},
+                "errors": ["bad"],
+                "source_row_number": 1,
+            }],
             [],
             [],
             [],

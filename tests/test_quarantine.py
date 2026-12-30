@@ -20,7 +20,11 @@ def test_split_tasks_quarantines_flagged_rows():
 
     assert clean == [{"task_id": "1"}]
     assert quarantined == [
-        {"record": {"task_id": "2"}, "errors": ["Invalid duration for task 2: 0"]}
+        {
+            "record": {"task_id": "2"},
+            "errors": ["Invalid duration for task 2: 0"],
+            "source_row_number": 2,
+        }
     ]
 
 
@@ -50,6 +54,22 @@ def test_split_tasks_keeps_every_duplicate_source_row():
     assert clean == []
     assert [entry["record"] for entry in quarantined] == tasks
     assert all(entry["errors"] == ["Duplicate task ID found: 1"] for entry in quarantined)
+
+
+def test_split_tasks_quarantines_all_canonical_duplicate_formats():
+    tasks = [
+        {"task_id": "123", "status": "open"},
+        {"task_id": " 00123 ", "status": "done"},
+    ]
+    task_errors = [
+        ("123", "Duplicate task ID found: 123"),
+        ("123", "Duplicate task ID found: 123"),
+    ]
+
+    clean, quarantined = split_tasks(tasks, task_errors)
+
+    assert clean == []
+    assert [entry["record"] for entry in quarantined] == tasks
 
 
 def test_split_tasks_quarantines_row_missing_task_id_key():
