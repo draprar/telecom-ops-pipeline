@@ -170,11 +170,13 @@ def test_source_change_during_capture_marks_run_failed(tmp_path, monkeypatch):
         stat = actual_fstat(file_descriptor)
         if calls == 1:
             return SimpleNamespace(
+                st_dev=stat.st_dev,
                 st_size=stat.st_size,
                 st_mtime_ns=stat.st_mtime_ns,
                 st_ino=stat.st_ino,
             )
         return SimpleNamespace(
+            st_dev=stat.st_dev,
             st_size=stat.st_size,
             st_mtime_ns=stat.st_mtime_ns + 1,
             st_ino=stat.st_ino,
