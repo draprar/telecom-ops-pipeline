@@ -89,6 +89,11 @@ jobs:
       - name: Create .env for CI
         run: cp .env.example .env
 
+      - name: Set Docker bind-mount user
+        run: |
+          echo "APP_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "APP_GID=$(id -g)" >> "$GITHUB_ENV"
+
       - name: Build and start Postgres + app
         run: docker compose up --build -d postgres app
 

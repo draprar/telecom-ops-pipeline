@@ -139,6 +139,9 @@ The `migrate` service runs `alembic upgrade head` against Postgres and exits; `a
 both wait for it to finish successfully (`depends_on: migrate: condition: service_completed_successfully`)
 before starting, so the schema always exists before anything tries to use it — on a fresh database
 just as much as on one that already has data from a previous version of the schema.
+The standalone `app` container runs with `APP_UID` / `APP_GID` (default `1000:1000`) so it can
+write snapshots beside the bind-mounted source data. On Linux, set these to the host user's IDs
+if they differ from the defaults.
 
 ## Managing schema changes
 
