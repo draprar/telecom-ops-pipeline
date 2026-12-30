@@ -1,10 +1,18 @@
 import os
+from decimal import Decimal
 
 import psycopg2
 from dotenv import load_dotenv
 from psycopg2.extras import Json
 
-from quarantine import SOURCE_CRM_TASKS, SOURCE_ERP_MATERIALS
+from numeric_contract import numeric_10_2
+from quarantine import (
+    SOURCE_CRM_TASKS,
+    SOURCE_ERP_MATERIALS,
+    SOURCE_HR_TECHNICIAN_LOGS,
+)
+from record_serialization import record_jsonb_value
+from task_ids import canonical_task_id
 
 load_dotenv()
 
@@ -31,7 +39,14 @@ def load_dim_technician(cur, rows):
         )
 
 def load_dim_material(cur, rows):
-    for row in rows:
+    validated_rows = [
+        (
+            row,
+            numeric_10_2(row["unit_cost"], "unit_cost", minimum=Decimal(0)),
+        )
+        for row in rows
+    ]
+    for row, unit_cost in validated_rows:
         cur.execute(
             """
             INSERT INTO dim_material (material_name, unit_cost)
@@ -39,7 +54,7 @@ def load_dim_material(cur, rows):
             ON CONFLICT (material_name) DO UPDATE SET
                 unit_cost = EXCLUDED.unit_cost
             """,
-            (row["material_name"], row["unit_cost"]),
+            (row["material_name"], unit_cost),
         )
  
  
@@ -97,12 +112,22 @@ def replace_material_lines(cur, material_lines, material_map, batch_task_ids):
     A full-file reload can drop a material from a task; DELETE-then-INSERT
     is the snapshot-safe way to drop stale (task_id, material_id) pairs.
     """
+    validated_lines = []
+    for row in material_lines:
+        quantity = numeric_10_2(
+            row["quantity"], "quantity", minimum=Decimal("0.01")
+        )
+        line_cost = numeric_10_2(
+            row["line_cost"], "line_cost", minimum=Decimal(0)
+        )
+        validated_lines.append((row, quantity, line_cost))
+
     if batch_task_ids:
         cur.execute(
             "DELETE FROM fact_work_order_materials WHERE task_id = ANY(%s)",
             (list(batch_task_ids),),
         )
-    for row in material_lines:
+    for row, quantity, line_cost in validated_lines:
         cur.execute(
             """
             INSERT INTO fact_work_order_materials
@@ -112,8 +137,8 @@ def replace_material_lines(cur, material_lines, material_map, batch_task_ids):
             (
                 row["task_id"],
                 material_map.get(row["material_name"]),
-                row["quantity"],
-                row["line_cost"],
+                quantity,
+                line_cost,
             ),
         )
 
@@ -121,46 +146,83 @@ def replace_material_lines(cur, material_lines, material_map, batch_task_ids):
 def _task_id_text(record):
     if not isinstance(record, dict) or record.get("task_id") is None:
         return None
-    text = str(record["task_id"]).strip()
-    return text or None
+    try:
+        return str(canonical_task_id(record["task_id"]))
+    except (TypeError, ValueError):
+        text = str(record["task_id"]).strip()
+        return text or None
 
 
-def load_quarantine_records(cur, pipeline_run_id, quarantined_tasks, quarantined_materials):
+def load_quarantine_records(
+    cur,
+    pipeline_run_id,
+    quarantined_tasks,
+    quarantined_materials,
+    quarantined_technicians=(),
+):
     """Insert DQ rows for this run. Does not commit."""
     rows = [
-        (SOURCE_CRM_TASKS, entry) for entry in quarantined_tasks
+        (entry.get("source_system", SOURCE_CRM_TASKS), entry)
+        for entry in quarantined_tasks
     ] + [
-        (SOURCE_ERP_MATERIALS, entry) for entry in quarantined_materials
+        (entry.get("source_system", SOURCE_ERP_MATERIALS), entry)
+        for entry in quarantined_materials
+    ] + [
+        (SOURCE_HR_TECHNICIAN_LOGS, entry)
+        for entry in quarantined_technicians
     ]
     for source_system, entry in rows:
+        source_row_number = entry.get("source_row_number")
+        if (
+            isinstance(source_row_number, bool)
+            or not isinstance(source_row_number, int)
+            or source_row_number <= 0
+            or source_row_number > 2_147_483_647
+        ):
+            raise ValueError(
+                "Application-generated quarantine rows require a positive "
+                "PostgreSQL INTEGER source_row_number"
+            )
         record = entry.get("record") or {}
         errors = list(entry.get("errors") or [])
         cur.execute(
             """
             INSERT INTO quarantine_records
-                (pipeline_run_id, source_system, task_id, source_row, errors)
-            VALUES (%s, %s, %s, %s, %s)
+                (pipeline_run_id, source_system, task_id, source_row, source_row_number, errors)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (pipeline_run_id, source_system, source_row_number)
+            WHERE source_row_number IS NOT NULL
+            DO NOTHING
             """,
             (
                 pipeline_run_id,
                 source_system,
                 _task_id_text(record),
-                Json(record),
+                Json(record_jsonb_value(record)),
+                source_row_number,
                 errors,
             ),
         )
 
 
 def commit_quarantine_records(
-    conn, pipeline_run_id, quarantined_tasks, quarantined_materials
+    conn,
+    pipeline_run_id,
+    quarantined_tasks,
+    quarantined_materials,
+    quarantined_technicians=(),
 ):
     """Commit the DQ table in its own transaction, before star load."""
-    if not quarantined_tasks and not quarantined_materials:
+    if not quarantined_tasks and not quarantined_materials and not quarantined_technicians:
         return
     try:
         with conn.cursor() as cur:
             load_quarantine_records(
-                cur, pipeline_run_id, quarantined_tasks, quarantined_materials
+                cur,
+                pipeline_run_id,
+                quarantined_tasks,
+                quarantined_materials,
+                quarantined_technicians,
             )
         conn.commit()
     except Exception:
@@ -178,10 +240,15 @@ def load_pipeline(
     dim_date_rows,
     fact_rows,
     material_lines,
+    quarantined_technicians=(),
 ):
     """Commit quarantine first, then load dimensions and facts."""
     commit_quarantine_records(
-        conn, pipeline_run_id, quarantined_tasks, quarantined_materials
+        conn,
+        pipeline_run_id,
+        quarantined_tasks,
+        quarantined_materials,
+        quarantined_technicians,
     )
     load_star_schema(
         conn,

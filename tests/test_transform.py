@@ -1,3 +1,7 @@
+from decimal import Decimal
+
+import pytest
+
 from transform import (
     build_dim_date,
     build_dim_material,
@@ -55,6 +59,21 @@ def test_build_fact_rows_does_not_embed_materials():
     ]
 
 
+def test_build_fact_rows_canonicalizes_leading_zero_and_whitespace():
+    tasks = [
+        {
+            "task_id": " 00123 ",
+            "technician_name": "Jan Kowalski",
+            "task_type": "repair",
+            "task_date": "2026-08-17",
+            "duration_minutes": "60",
+            "status": "completed",
+        }
+    ]
+
+    assert build_fact_rows(tasks)[0]["task_id"] == 123
+
+
 def test_build_material_lines_keeps_one_row_per_material():
     materials = [
         {"task_id": "1", "material_name": "cable", "quantity": 2, "unit_cost": 10},
@@ -82,5 +101,59 @@ def test_build_material_lines_sums_duplicate_source_rows():
     ]
 
 
+def test_build_material_lines_uses_decimal_exact_values():
+    materials = [
+        {"task_id": "123", "material_name": "cable", "quantity": "0.1", "unit_cost": "0.1"},
+        {"task_id": "123", "material_name": "cable", "quantity": "0.2", "unit_cost": "0.1"},
+    ]
+
+    result = build_material_lines(materials)
+
+    assert result[0]["quantity"] == Decimal("0.3")
+    assert result[0]["line_cost"] == Decimal("0.03")
+
+
 def test_build_material_lines_empty():
     assert build_material_lines([]) == []
+
+
+def test_build_material_lines_applies_half_up_only_to_final_line_cost():
+    rows = [{"task_id": 1, "material_name": "cable", "quantity": "0.01", "unit_cost": "0.50"}]
+    assert build_material_lines(rows)[0]["line_cost"] == Decimal("0.01")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("quantity", "1.234"), ("unit_cost", "1.234")],
+)
+def test_build_material_lines_rejects_over_scale_without_rounding(field, value):
+    row = {"task_id": 1, "material_name": "cable", "quantity": "1", "unit_cost": "1"}
+    row[field] = value
+    with pytest.raises(ValueError, match="two effective decimal places"):
+        build_material_lines([row])
+
+
+def test_build_material_lines_rejects_aggregate_quantity_over_numeric_limit():
+    rows = [
+        {"task_id": 1, "material_name": "cable", "quantity": "99999999.99", "unit_cost": "0"},
+        {"task_id": 1, "material_name": "cable", "quantity": "0.01", "unit_cost": "0"},
+    ]
+    with pytest.raises(ValueError, match="NUMERIC\\(10,2\\) range"):
+        build_material_lines(rows)
+
+
+def test_build_material_lines_rejects_line_cost_over_numeric_limit_after_rounding():
+    rows = [
+        {"task_id": 1, "material_name": "cable", "quantity": "1", "unit_cost": "99999999.99"},
+        {"task_id": 1, "material_name": "cable", "quantity": "0.01", "unit_cost": "0.50"},
+    ]
+    with pytest.raises(ValueError, match="line_cost"):
+        build_material_lines(rows)
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_build_material_lines_rejects_nonfinite_decimal(value):
+    with pytest.raises(ValueError, match="finite"):
+        build_material_lines(
+            [{"task_id": 1, "material_name": "cable", "quantity": value, "unit_cost": "1"}]
+        )

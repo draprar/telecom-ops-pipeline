@@ -41,6 +41,7 @@ services:
   app:
     build: .
     container_name: telecom_ops_app
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     depends_on:
       postgres:
         condition: service_healthy

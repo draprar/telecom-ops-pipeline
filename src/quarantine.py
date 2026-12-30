@@ -9,10 +9,12 @@ they never raise. This is documented in README under "Design decisions &
 known simplifications".
 """
 
+from task_ids import canonical_task_id
 from validate import task_id_label
 
 SOURCE_CRM_TASKS = "crm_tasks"
 SOURCE_ERP_MATERIALS = "erp_materials"
+SOURCE_HR_TECHNICIAN_LOGS = "technician_logs"
 
 
 def split_tasks(tasks, task_errors):
@@ -24,13 +26,19 @@ def split_tasks(tasks, task_errors):
     """
     errors_by_task = {}
     for task_id, message in task_errors:
-        errors_by_task.setdefault(task_id, []).append(message)
+        grouped_errors = errors_by_task.setdefault(task_id, [])
+        if message not in grouped_errors:
+            grouped_errors.append(message)
 
     clean, quarantined = [], []
-    for row in tasks:
+    for source_row_number, row in enumerate(tasks, start=1):
         row_key = task_id_label(row)
         if row_key in errors_by_task:
-            quarantined.append({"record": row, "errors": errors_by_task[row_key]})
+            quarantined.append({
+                "record": row,
+                "errors": errors_by_task[row_key],
+                "source_row_number": source_row_number,
+            })
         else:
             clean.append(row)
     return clean, quarantined
@@ -51,14 +59,21 @@ def split_materials(materials, material_errors, clean_task_ids):
 
     clean, quarantined = [], []
     for index, row in enumerate(materials):
-        task_id = str(row.get("task_id", "")).strip()
+        try:
+            task_id = str(canonical_task_id(row.get("task_id")))
+        except (TypeError, ValueError):
+            task_id = task_id_label(row)
         reasons = list(errors_by_index.get(index, []))
         if task_id not in clean_task_ids and not reasons:
             reasons.append(
                 f"Task ID {row.get('task_id')} was quarantined, so its materials are too"
             )
         if reasons:
-            quarantined.append({"record": row, "errors": reasons})
+            quarantined.append({
+                "record": row,
+                "errors": reasons,
+                "source_row_number": index + 1,
+            })
         else:
             clean.append(row)
     return clean, quarantined

@@ -2,6 +2,8 @@ venv/
 data/raw/
 /data/staging/
 /data/quarantine/
+/data/snapshots/
+/data/snapshot_registry/
 __pycache__/
 *.pyc
 .env
